@@ -1,136 +1,136 @@
-# NIR Calibration Transfer Across Scanners
+# Self-Supervised Spectral Foundation Model for Multi-Gas Analysis
 
-Predicts `TLC/SUM` and `Starch/SUM` (percentage scale) from near-infrared reflectance spectra, and tests whether a calibration built on five scanners works on another one.
+A masked autoencoder is pre-trained on unlabeled spectra, then a small head uses 10% of the training groups to **identify substances** and **estimate their concentration (ppm)**. It is benchmarked against PLSR and CLS.
 
-## Contents
-- [Recommendation](#recommendation)
-- [Data](#data)
-- [Method](#method)
-- [Results](#results)
-- [Blind predictions](#blind-predictions)
-- [Limitations](#limitations)
-- [Getting started](#getting-started)
-- [Project structure](#project-structure)
+## Summary
+- On clean test spectra, the pre-trained model (SFM) has the best macro-level F1, MAE and R² of the four methods compared.
+- **It is not robust to noise or wavenumber shift.** Its MAE rises from 64 to 864 ppm at the highest noise level and to 1118 ppm at the largest shift.
+- This is a research prototype, not a certified safety sensor.
 
-## Recommendation
-Use the **original calibration without bias correction**: SNV + PLS for TLC/SUM and raw PLS for Starch/SUM. Treat this as provisional.
-
-**Main limitation:** scanner 74 has no independent accuracy test, and only 24 samples are labelled.
-
-## Data
-| Item | Description |
+## Dataset
+| Item | Value |
 |---|---|
-| Spectra | 7 CSV files, one per scanner, 257 reflectance channels |
-| Readings | 30 samples × 3 repeats = 90 per scanner |
-| Reference values | `Reference values.xlsx`, 24 labelled samples |
-| Blind samples | 2, 4, 13, 18, 21, 27 |
-| Reading ID | `303` means sample 30, repeat 3 |
-| Shared grid | 3921.57 to 7407.35 cm⁻¹, 257 points, linear interpolation |
+| Source | `Internship_Spectra_3M`, 100 HDF5 shards (not in this repository) |
+| Spectra | 3,000,000 in 1,000,000 groups (3 rows per group) |
+| Channels | 257, from 2083.3 to 7142.7 cm⁻¹ |
+| Valid channel values | 76.2% |
+| Rows usable for concentration | 83.0% |
+| Split by `group_id` | train 2,549,724 / validation 150,291 / test 299,985 |
+| Labeled share | 254,973 training rows (211,764 with complete ppm) |
 
-| Scanners | Role |
+**Targets (10 most frequent):** CO2, H2O, CS2, HCN, C2H4, H2S, CO, SO2, NO, NH3.
+
+## Model
+| Component | Description |
 |---|---|
-| 3, 4, 11, 22, 52 | Source (training) |
-| 41 | Calibration transfer test |
-| 74 | Final prediction |
+| Input | 257 channels padded to 272, split into 17 patches of 16, with validity flags |
+| Backbone | 1D Transformer: 4 layers, width 128, 4 heads |
+| Pre-training | 4 of 17 patches masked; loss on hidden, valid channels only; 7 epochs |
+| Masked MSE | 0.193 (epoch 1) to 0.033 (epoch 7), standardised units |
+| Head | Frozen backbone, one hidden layer (256), presence and concentration outputs |
 
-The audit found no missing, unexpected or duplicate readings and no non-positive reflectance. Values above 100% are kept, since a sample can reflect more than the reference tile. Raw data are not included in this repository.
-
-## Method
-1. **Preprocessing:** the three repeats are averaged. SNV (standard normal variate) normalises each spectrum using only its own mean and standard deviation.
-2. **Models:** training-mean baseline, PLS, and SNV + PLS. The number of components (1 to 12) is tuned by grouped 5-fold cross-validation inside the training data.
-3. **Validation:** 24-fold leave-one-physical-sample-out. All repeats and scanners of a sample stay together.
-4. **Transfer:** up to six standards are chosen with the Kennard-Stone method from source spectra. The bias offset is the mean paired difference between the new scanner and the source scanners.
-5. **Decision rule:** RMSEP on scanner 41 must be at most half the reference standard deviation. Bias correction is used only if the 95% bootstrap interval for the change in MAE is entirely below zero. These limits are project assumptions, not supplied tolerances.
-6. **Review flag:** set when repeats disagree strongly, the spectrum shape is unusual (PCA residual from 8 components), or a prediction falls outside 0 to 100.
+**Baselines**
+- **Untrained backbone:** same architecture and head, without pre-training.
+- **PLSR:** 5 components, selected on validation.
+- **CLS:** substance spectra estimated from the labeled rows, with a cubic baseline and non-negative fit.
 
 ## Results
-All errors are in percentage points, on held-out samples.
-
-### Model selection (mean RMSEP, source scanners)
-| Target | PLS | SNV + PLS | Chosen |
+### Clean test spectra (30,000 rows)
+| Method | F1 | MAE (ppm) | R² |
 |---|---|---|---|
-| TLC/SUM | 5.96 | **4.84** | SNV + PLS |
-| Starch/SUM | **5.30** | 5.62 | PLS |
+| **SFM** | **0.569** | **66.8** | **0.894** |
+| Untrained backbone | 0.473 | 100.6 | 0.630 |
+| PLSR | 0.291 | 230.1 | 0.241 |
+| CLS | 0.304 | 4348.2 | -28.757 |
 
-### Transfer to scanner 41 (RMSEP)
-| Target | Mean baseline | Original | Bias-corrected | Limit |
-|---|---|---|---|---|
-| TLC/SUM | 15.82 | 4.88 | 4.60 | 7.74 |
-| Starch/SUM | 12.98 | 6.08 | 5.68 | 6.35 |
+### Accuracy under degradation (MAE in ppm, lower is better)
+Distortions are added to 5,000 test spectra, with no retraining. Noise and drift levels are fractions of the training standard deviation; shift is in channels (about 19.8 cm⁻¹ each).
 
-### Is bias correction worth it?
-| Target | MAE change | 95% interval |
-|---|---|---|
-| TLC/SUM | -0.14 | -0.89 to 0.64 |
-| Starch/SUM | -0.21 | -0.86 to 0.41 |
+| Distortion | Level | SFM | Untrained | PLSR | CLS |
+|---|---|---|---|---|---|
+| None | 0 | **64.3** | 92.5 | 219.5 | 4390.5 |
+| Noise | 0.02 | 98.6 | **93.2** | 219.6 | 4390.4 |
+| Noise | 0.05 | 232.9 | **98.7** | 220.5 | 4397.6 |
+| Noise | 0.2 | 864.1 | **153.3** | 230.5 | 4473.7 |
+| Baseline drift | 0.2 | **67.0** | 96.3 | 239.7 | 4390.5 |
+| Baseline drift | 0.5 | **95.9** | 113.3 | 291.9 | 4390.5 |
+| Wavenumber shift | 0.5 | 160.1 | **105.2** | 221.6 | 4536.1 |
+| Wavenumber shift | 4.0 | 1118.0 | **241.7** | 266.4 | 6629.8 |
 
-Both intervals include zero, so a benefit is not established. Removing one standard moves the offset by at most 0.57 (TLC) and 0.87 (Starch).
+SFM handles baseline drift best. Under noise and shift, the untrained control is more stable, so pre-training on clean spectra may have made the model sensitive to these distortions. This explanation has not been tested. Training-time noise and shift augmentation is a natural next experiment.
 
-### Data leakage check
-Fixed 8-component PLS, one split.
+### Physics simulator (bonus, synthetic data only)
+HITRAN lines, Beer-Lambert law, 40 cm⁻¹ instrument line shape, 100 cm path, 50,000 spectra with noise, shift and baseline drift. Gases: H2O, CO2, O3, N2O, CO, CH4, NO, SO2, NO2, NH3.
 
-| Target | Random scan split (wrong) | Grouped by sample |
-|---|---|---|
-| TLC/SUM | 4.00 | 8.12 |
-| Starch/SUM | 3.78 | 6.05 |
+| Method | F1 | MAE (ppm) | R² |
+|---|---|---|---|
+| PLSR | 0.822 | 68.3 | 0.990 |
+| CLS (true library) | 0.785 | 561.4 | -0.478 |
 
-### Largest error
-Sample 25 on scanner 22, TLC/SUM: predicted 20.31 against a reference of 3.43. The other scanners do not show a similar error, which points to an instrument-specific problem. The review rule did **not** flag it.
-
-## Blind predictions
-[`results/predictions.csv`](results/predictions.csv) has 42 rows (6 samples × 7 scanners):
-
-```
-scanner_id,sample_id,TLC/SUM,Starch/SUM,review
-```
-
-`review = 1` means at least one prediction needs checking. Ten rows are flagged: all six from scanner 74, and sample 2 on scanners 3, 4, 11 and 41.
-
-Sample 2 has negative Starch/SUM on scanners 3, 4, 11, 41 and 74. These are not valid concentrations. Its values on scanners 22 and 52 (1.39 and 3.95) are not flagged but should be checked too.
+SFM was not evaluated on these data, so do not compare this table with the ones above.
 
 ## Limitations
-- The labelled set is small (24 samples).
-- The model type was chosen on the same folds that report its error, so errors are probably optimistic.
-- The bootstrap result applies to scanner 41 with these samples only.
-- Blind-set accuracy cannot be measured without reference values.
-- Passing the review rule does not guarantee an accurate prediction.
+- Only 10 of 5,322 merged substance keys are modeled.
+- Some targets also appear under a second key (for example a CAS number) that was not merged.
+- Where one substance is listed twice in a row, the ppm values are summed. This is an assumption.
+- PLSR selected the smallest number of components tried (5), so this baseline may not be well tuned.
+- Degradation tests are artificial distortions; nothing was validated on a physical instrument.
+- Results come from one run with seed 42.
 
-## Getting started
-Requires Python 3.12.
+## Requirements
+The recorded run used Python 3.12.10 and PyTorch 2.14.1 (CUDA 13.0) on a Quadro T2000. A GPU is required by default, and the spectra need about 4 GB of RAM.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-pytest -q                        # tests, no data needed
-python build_report.py           # rebuild CSV and report from saved notebook outputs
+pip install numpy scipy pandas h5py torch scikit-learn plotly nbformat nbconvert ipykernel hitran-api
+pip install anthropic            # optional: plain-language explanations
 ```
 
-To reproduce the analysis, copy `Scanner_{3,4,11,22,41,52,74}.csv` and `Reference values.xlsx` into `data/raw/`, then run:
+## How to run
+1. Place the dataset next to the notebook:
+   ```
+   SFM_Spectra_3M_updated.ipynb
+   Internship_Spectra_3M/
+   ├── data/            # spectra_0000.h5 ... spectra_0099.h5
+   ├── components.json
+   └── manifest.json
+   ```
+2. Open the notebook and choose **Run All**, or run:
+   ```bash
+   jupyter nbconvert --to notebook --execute SFM_Spectra_3M_updated.ipynb --output executed.ipynb --ExecutePreprocessor.timeout=-1
+   ```
+3. Open `outputs/report.html` in a browser.
 
-```bash
-jupyter nbconvert --to notebook --execute NIR_Chemometrics_Complete_Analysis_Arabic.ipynb --output-dir outputs --output executed.ipynb --ExecutePreprocessor.timeout=1200
+Settings are in the configuration cell:
+- `QUICK = True` runs a small test on 2 shards with demo (not HITRAN) bands.
+- `REQUIRE_GPU = False` allows running on the CPU.
+- The full run downloads HITRAN data and needs internet access.
+- Set `ANTHROPIC_API_KEY` to enable the optional explanation layer.
+
+## Files
+| File | Purpose |
+|---|---|
+| `SFM_Spectra_3M_updated.ipynb` | Full pipeline (English and Arabic notes) |
+| `dataset_loader.py` | Data loading and group split (written by the notebook) |
+| `model.py` | Autoencoder and head (written by the notebook) |
+| `physics.py` | Spectral simulator (written by the notebook) |
+| `outputs/report.html` | Interactive report: accuracy tables, reconstructions, t-SNE, degradation plots |
+| `outputs/sfm.pt`, `outputs/head.pt` | Saved weights (not committed) |
+
+## Keeping data out of Git
+Use this `.gitignore`:
 ```
-
-This creates `models/model.joblib` and the files in `outputs/`. Predict one sample without retraining:
-
-```bash
-python inference.py models/model.joblib data/raw/Scanner_41.csv 2
+Internship_Spectra_3M/
+*.h5
+*.npy
+*.npz
+outputs/*.pt
+outputs/bonus_cache/
+executed.ipynb
+__pycache__/
+.ipynb_checkpoints/
+.venv/
+.env
 ```
-
-Only load `.joblib` files you trust. See [`Instructions.md`](Instructions.md) for details.
-
-## Project structure
-```
-.
-├── NIR_Chemometrics_Complete_Analysis_Arabic.ipynb   # analysis (English and Arabic)
-├── inference.py          # loading and prediction
-├── build_report.py       # CSV and report from saved outputs
-├── requirements.txt      # pinned dependencies
-├── Instructions.md
-├── data/raw/             # input files (ignored by git)
-├── results/
-│   ├── predictions.csv
-│   └── report.html       # offline interactive report (download, then open)
-└── tests/test_project.py
-```
+Running the notebook rewrites `.gitignore` and `requirements.txt` with shorter versions, so check both before committing.
